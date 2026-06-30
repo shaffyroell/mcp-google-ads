@@ -368,6 +368,11 @@ The Google Ads MCP now supports environment file configuration for easier setup.
    
    # Optional: Manager Account ID (if applicable)
    GOOGLE_ADS_LOGIN_CUSTOMER_ID=your_manager_account_id
+
+   # Optional: Google Ads API version (defaults to v24)
+   # Google sunsets each major version ~1 year after launch, so keep this current.
+   # See https://developers.google.com/google-ads/api/docs/sunset-dates
+   GOOGLE_ADS_API_VERSION=v24
    ```
 
 4. Save the file.

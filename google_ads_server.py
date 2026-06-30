@@ -35,7 +35,7 @@ mcp = FastMCP(
 
 # Constants and configuration
 SCOPES = ['https://www.googleapis.com/auth/adwords']
-API_VERSION = os.environ.get("GOOGLE_ADS_API_VERSION", "v20")
+API_VERSION = os.environ.get("GOOGLE_ADS_API_VERSION", "v24")
 
 # Load environment variables
 try:
@@ -494,11 +494,11 @@ async def run_gaql(
         WHERE metrics.clicks > 100
     
     3. Keyword analysis:
-        SELECT 
-          keyword.text, 
-          metrics.average_position, 
-          metrics.ctr
-        FROM keyword_view 
+        SELECT
+          keyword.text,
+          metrics.ctr,
+          metrics.average_cpc
+        FROM keyword_view
         ORDER BY metrics.impressions DESC
         
     4. Get conversion data:
