@@ -9,7 +9,10 @@ Setup
   GOOGLE_ADS_CLIENT_ID      – OAuth 2.0 Web Application client ID
   GOOGLE_ADS_CLIENT_SECRET  – OAuth 2.0 client secret
   GOOGLE_ADS_DEVELOPER_TOKEN – Google Ads API developer token
-  SECRET_KEY                – Cookie signing secret (auto-generated if unset)
+  SECRET_KEY                – Signs/encrypts tokens and cookies. Set this to a
+                              long random value and never change it, or every
+                              connected Claude client is signed out. If unset it
+                              is derived from GOOGLE_ADS_CLIENT_SECRET.
   BASE_URL                  – Public URL, e.g. https://my-app.up.railway.app
   PORT                      – Listen port (default: 8080)
 
@@ -28,9 +31,14 @@ import logging
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 from typing import Any
 
+import anyio
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from mcp.server.auth.provider import (
@@ -38,6 +46,7 @@ from mcp.server.auth.provider import (
     AuthorizationCode,
     AuthorizationParams,
     OAuthAuthorizationServerProvider,
+    RefreshToken,
     TokenError,
 )
 from mcp.server.auth.routes import create_auth_routes
@@ -107,14 +116,73 @@ def _make_flow(redirect_uri: str) -> Flow:
 
 
 def _creds_from_store(data: dict) -> Credentials:
-    return Credentials(
+    """Rebuild Google credentials from a token payload.
+
+    The Google OAuth client id/secret come from the environment (older tokens
+    carried them inline; those are still honoured). ``expiry`` must be set or
+    google-auth treats the access token as valid forever and never refreshes
+    it — Google access tokens only live ~1 hour. Missing expiry (legacy
+    tokens) is treated as already expired so the first call refreshes.
+    """
+    expiry_ts = data.get("expiry")
+    expiry = (
+        datetime.fromtimestamp(expiry_ts, timezone.utc).replace(tzinfo=None)
+        if expiry_ts
+        else datetime(1970, 1, 1)
+    )
+    creds = Credentials(
         token=data["token"],
         refresh_token=data.get("refresh_token"),
         token_uri=data.get("token_uri", "https://oauth2.googleapis.com/token"),
-        client_id=data["client_id"],
-        client_secret=data["client_secret"],
+        client_id=data.get("client_id") or os.environ.get("GOOGLE_ADS_CLIENT_ID"),
+        client_secret=data.get("client_secret") or os.environ.get("GOOGLE_ADS_CLIENT_SECRET"),
         scopes=data.get("scopes"),
     )
+    creds.expiry = expiry
+    return creds
+
+
+def _creds_to_store(creds: Credentials) -> dict:
+    """Serialise Google credentials for embedding in an (encrypted) token.
+
+    The OAuth client id/secret are deliberately left out — they live in env.
+    """
+    expiry = None
+    if creds.expiry:
+        expiry = int(creds.expiry.replace(tzinfo=timezone.utc).timestamp())
+    return {
+        "token": creds.token,
+        "refresh_token": creds.refresh_token,
+        "token_uri": creds.token_uri,
+        "scopes": list(creds.scopes) if creds.scopes else _SCOPES,
+        "expiry": expiry,
+    }
+
+
+# Refreshed Google access tokens, keyed by a hash of the Google refresh token.
+# Bearer tokens are immutable, so without this every MCP request made more
+# than an hour after the bearer was minted would hit Google's token endpoint.
+# Purely an optimisation: losing it on restart costs one refresh per user.
+_google_token_cache: dict[str, tuple[str, datetime]] = {}
+
+
+def _cache_key(creds: Credentials) -> str | None:
+    if not creds.refresh_token:
+        return None
+    return hashlib.sha256(creds.refresh_token.encode()).hexdigest()
+
+
+def _apply_cached_google_token(creds: Credentials) -> None:
+    key = _cache_key(creds)
+    cached = _google_token_cache.get(key) if key else None
+    if cached and (creds.expiry is None or cached[1] > creds.expiry):
+        creds.token, creds.expiry = cached
+
+
+def _remember_google_token(creds: Credentials) -> None:
+    key = _cache_key(creds)
+    if key and creds.token and creds.expiry:
+        _google_token_cache[key] = (creds.token, creds.expiry)
 
 
 async def _fetch_email(access_token: str) -> str:
@@ -147,52 +215,208 @@ def _page(body: str) -> HTMLResponse:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# Self-contained bearer tokens — survive server restarts, no DB needed.
-# Format: base64url(json_payload) + "." + hmac_sha256_hex
+# Self-contained tokens — survive server restarts and redeploys, no DB needed.
+#
+# Access and refresh tokens are Fernet-encrypted (AES + HMAC) JSON payloads,
+# because they carry the user's Google refresh token. Client IDs from
+# dynamic registration are HMAC-signed (not secret) payloads, so a client
+# Claude registered before a restart is still recognised afterwards.
+#
+# Everything is keyed off SECRET_KEY: rotating it signs everyone out.
 # ---------------------------------------------------------------------------
 
-_TOKEN_TTL = 8 * 3600  # 8 hours
+_ACCESS_TOKEN_TTL = 8 * 3600            # 8 hours; Claude refreshes silently
+_REFRESH_TOKEN_TTL = 365 * 24 * 3600    # 1 year, renewed on every refresh
+_CLIENT_ID_PREFIX = "mcpc_"
 
 
-def _encode_token(payload: dict, secret: str) -> str:
-    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
-    sig = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
-    return f"{body}.{sig}"
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def _decode_token(token: str, secret: str) -> dict | None:
-    try:
-        body, sig = token.rsplit(".", 1)
-        expected = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _resolve_secret_key() -> str:
+    explicit = os.environ.get("SECRET_KEY")
+    if explicit:
+        return explicit
+    google_secret = os.environ.get("GOOGLE_ADS_CLIENT_SECRET")
+    if google_secret:
+        logger.warning(
+            "SECRET_KEY is not set; deriving one from GOOGLE_ADS_CLIENT_SECRET so "
+            "tokens survive restarts. Set SECRET_KEY explicitly for production."
+        )
+        return hashlib.sha256(b"mcp-google-ads/secret-key:" + google_secret.encode()).hexdigest()
+    logger.warning(
+        "SECRET_KEY is not set and there is no GOOGLE_ADS_CLIENT_SECRET to derive "
+        "one from: using a random key. Every restart will sign all clients out."
+    )
+    return secrets.token_hex(32)
+
+
+class _TokenCodec:
+    """Encrypts/decrypts token payloads and signs client IDs."""
+
+    def __init__(self, secret: str) -> None:
+        self._secret = secret
+        fernet_key = base64.urlsafe_b64encode(
+            hashlib.sha256(b"mcp-google-ads/fernet:" + secret.encode()).digest()
+        )
+        self._fernet = Fernet(fernet_key)
+
+    def _mac(self, purpose: str, data: str) -> str:
+        return hmac.new(
+            self._secret.encode(), f"{purpose}:{data}".encode(), hashlib.sha256
+        ).hexdigest()
+
+    # --- access / refresh tokens -------------------------------------------
+
+    def encode(self, payload: dict) -> str:
+        return self._fernet.encrypt(json.dumps(payload).encode()).decode()
+
+    def decode(self, token: str, typ: str) -> dict | None:
+        """Return the payload if ``token`` is a valid, unexpired ``typ`` token."""
+        try:
+            payload = json.loads(self._fernet.decrypt(token.encode()))
+        except (InvalidToken, ValueError, TypeError):
+            payload = self._decode_legacy(token) if typ == "access" else None
+        if not payload or payload.get("typ", "access") != typ:
             return None
-        payload = json.loads(base64.urlsafe_b64decode(body))
         if time.time() > payload.get("expires_at", 0):
             return None
         return payload
-    except Exception:
-        return None
+
+    def _decode_legacy(self, token: str) -> dict | None:
+        """Pre-encryption access tokens: base64(json).hmac_hex. Kept so that
+        connections made before this deploy keep working until they expire."""
+        try:
+            body, sig = token.rsplit(".", 1)
+            expected = hmac.new(self._secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                return None
+            payload = json.loads(base64.urlsafe_b64decode(body))
+            return payload if "typ" not in payload else None
+        except Exception:
+            return None
+
+    # --- stateless client registrations ------------------------------------
+
+    def encode_client_id(self, meta: dict) -> str:
+        body = _b64e(json.dumps(meta, separators=(",", ":")).encode())
+        return f"{_CLIENT_ID_PREFIX}{body}.{self._mac('client-id', body)[:32]}"
+
+    def decode_client_id(self, client_id: str) -> dict | None:
+        if not client_id.startswith(_CLIENT_ID_PREFIX):
+            return None
+        try:
+            body, sig = client_id[len(_CLIENT_ID_PREFIX):].rsplit(".", 1)
+            if not hmac.compare_digest(sig, self._mac("client-id", body)[:32]):
+                return None
+            return json.loads(_b64d(body))
+        except Exception:
+            return None
+
+    def client_secret_for(self, client_id: str) -> str:
+        return self._mac("client-secret", client_id)
 
 
 class GoogleOAuthProvider(OAuthAuthorizationServerProvider):
     """MCP OAuth AS that proxies authentication to Google OAuth 2.0.
 
-    Bearer tokens are self-contained HMAC-signed payloads so they survive
-    server restarts without any external storage.
+    Fully stateless across restarts: client registrations, access tokens and
+    refresh tokens are all self-contained. Only the short-lived (~minutes)
+    login handshake state lives in memory.
     """
 
     def __init__(self, secret_key: str) -> None:
-        self._secret = secret_key
+        self._codec = _TokenCodec(secret_key)
+        # Clients registered by an older build (random UUID ids) — only valid
+        # until the next restart. New registrations are stateless.
         self._clients: dict[str, OAuthClientInformationFull] = {}
         self._auth_codes: dict[str, AuthorizationCode] = {}
         self._auth_code_creds: dict[str, dict] = {}
         self._pending: dict[str, dict[str, Any]] = {}
 
+    # --- clients -----------------------------------------------------------
+
+    def new_client(
+        self,
+        redirect_uris: list[str],
+        auth_method: str,
+        grant_types: list[str],
+        response_types: list[str],
+    ) -> OAuthClientInformationFull:
+        issued_at = int(time.time())
+        client_id = self._codec.encode_client_id({
+            "r": redirect_uris,
+            "m": auth_method,
+            "g": grant_types,
+            "t": response_types,
+            "i": issued_at,
+        })
+        return self._client_from_meta(client_id, self._codec.decode_client_id(client_id))
+
+    def _client_from_meta(self, client_id: str, meta: dict) -> OAuthClientInformationFull:
+        auth_method = meta["m"]
+        return OAuthClientInformationFull(
+            client_id=client_id,
+            client_secret=(
+                self._codec.client_secret_for(client_id) if auth_method != "none" else None
+            ),
+            client_id_issued_at=meta["i"],
+            redirect_uris=meta["r"],
+            token_endpoint_auth_method=auth_method,
+            grant_types=meta["g"],
+            response_types=meta["t"],
+            scope=" ".join(_SCOPES),
+        )
+
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        meta = self._codec.decode_client_id(client_id)
+        if meta is not None:
+            return self._client_from_meta(client_id, meta)
         return self._clients.get(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         self._clients[client_info.client_id] = client_info
+
+    # --- tokens ------------------------------------------------------------
+
+    def _issue_tokens(
+        self, creds_data: dict, email: str, client_id: str, scopes: list[str]
+    ) -> OAuthToken:
+        now = int(time.time())
+        common = {
+            "credentials": creds_data,
+            "email": email,
+            "client_id": client_id,
+            "scopes": list(scopes),
+        }
+        access = self._codec.encode(
+            {**common, "typ": "access", "expires_at": now + _ACCESS_TOKEN_TTL}
+        )
+        refresh = self._codec.encode(
+            {**common, "typ": "refresh", "expires_at": now + _REFRESH_TOKEN_TTL}
+        )
+        return OAuthToken(
+            access_token=access,
+            token_type="Bearer",
+            expires_in=_ACCESS_TOKEN_TTL,
+            scope=" ".join(scopes),
+            refresh_token=refresh,
+        )
+
+    def browser_session_token(self, creds_data: dict, email: str) -> str:
+        return self._codec.encode({
+            "credentials": creds_data,
+            "email": email,
+            "client_id": "browser",
+            "scopes": _SCOPES,
+            "typ": "access",
+            "expires_at": int(time.time()) + 86400,
+        })
 
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
@@ -229,32 +453,65 @@ class GoogleOAuthProvider(OAuthAuthorizationServerProvider):
         if creds_data is None:
             raise TokenError(error="invalid_grant", error_description="Credentials not found")
 
-        del self._auth_codes[authorization_code.code]
+        self._auth_codes.pop(authorization_code.code, None)
 
-        expires_at = int(time.time()) + _TOKEN_TTL
-        payload = {
-            "credentials": creds_data["credentials"],
-            "email": creds_data["email"],
-            "client_id": client.client_id,
-            "scopes": list(authorization_code.scopes),
-            "expires_at": expires_at,
-        }
-        bearer = _encode_token(payload, self._secret)
-        return OAuthToken(
-            access_token=bearer,
-            token_type="Bearer",
-            expires_in=_TOKEN_TTL,
-            scope=" ".join(authorization_code.scopes),
+        return self._issue_tokens(
+            creds_data["credentials"],
+            creds_data["email"],
+            client.client_id,
+            list(authorization_code.scopes),
         )
 
-    async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str):
-        return None
+    async def load_refresh_token(
+        self, client: OAuthClientInformationFull, refresh_token: str
+    ) -> RefreshToken | None:
+        payload = self._codec.decode(refresh_token, typ="refresh")
+        if payload is None:
+            return None
+        return RefreshToken(
+            token=refresh_token,
+            client_id=payload["client_id"],
+            scopes=payload["scopes"],
+            expires_at=payload["expires_at"],
+        )
 
-    async def exchange_refresh_token(self, client, refresh_token, scopes):
-        raise TokenError(error="unsupported_grant_type")
+    async def exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+    ) -> OAuthToken:
+        payload = self._codec.decode(refresh_token.token, typ="refresh")
+        if payload is None:
+            raise TokenError(error="invalid_grant", error_description="refresh token is invalid")
+
+        # Refresh the Google access token now, so the new bearer starts with a
+        # fresh one and so a revoked/expired Google grant surfaces here as
+        # invalid_grant (Claude then asks the user to reconnect) instead of as
+        # confusing tool errors later.
+        creds = _creds_from_store(payload["credentials"])
+        try:
+            await anyio.to_thread.run_sync(creds.refresh, GoogleAuthRequest())
+        except RefreshError as exc:
+            logger.warning("Google refresh failed for %s: %s", payload.get("email"), exc)
+            raise TokenError(
+                error="invalid_grant",
+                error_description="Google authorization expired or was revoked; please reconnect",
+            ) from exc
+        except Exception:
+            # Transient (network, Google 5xx): don't sign the user out over it.
+            # Keep the old Google token; it is refreshed on first use instead.
+            logger.exception("Transient error refreshing Google token; keeping existing credentials")
+        else:
+            _remember_google_token(creds)
+            # Google normally omits refresh_token on refresh; google-auth keeps the old one.
+            payload["credentials"] = _creds_to_store(creds)
+
+        logger.info("Refreshed MCP tokens for %s", payload.get("email"))
+        return self._issue_tokens(payload["credentials"], payload["email"], client.client_id, scopes)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        payload = _decode_token(token, self._secret)
+        payload = self._codec.decode(token, typ="access")
         if payload is None:
             return None
         return AccessToken(
@@ -264,11 +521,11 @@ class GoogleOAuthProvider(OAuthAuthorizationServerProvider):
             expires_at=payload["expires_at"],
         )
 
-    async def revoke_token(self, token: AccessToken) -> None:
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         pass  # stateless tokens cannot be revoked; they expire naturally
 
     def decode_token_payload(self, token: str) -> dict | None:
-        return _decode_token(token, self._secret)
+        return self._codec.decode(token, typ="access")
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +533,7 @@ class GoogleOAuthProvider(OAuthAuthorizationServerProvider):
 # ---------------------------------------------------------------------------
 
 def create_app() -> Starlette:
-    secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+    secret_key = _resolve_secret_key()
     base_url = os.environ.get("BASE_URL", "").rstrip("/")
 
     provider = GoogleOAuthProvider(secret_key)
@@ -354,28 +611,28 @@ def create_app() -> Starlette:
             )
 
         auth_method: str = body.get("token_endpoint_auth_method") or "none"
-        client_secret = secrets.token_hex(32) if auth_method != "none" else None
+        if auth_method not in ("none", "client_secret_post", "client_secret_basic"):
+            return JSONResponse(
+                {"error": "invalid_client_metadata",
+                 "error_description": f"unsupported token_endpoint_auth_method {auth_method}"},
+                status_code=400,
+            )
 
-        import uuid
-        client_id = str(uuid.uuid4())
-        issued_at = int(time.time())
-
-        client_info = OAuthClientInformationFull(
-            client_id=client_id,
-            client_secret=client_secret,
-            client_id_issued_at=issued_at,
-            redirect_uris=redirect_uris_raw,
-            token_endpoint_auth_method=auth_method,
-            grant_types=grant_types,
+        # Stateless client id: the registration is encoded (and signed) in the
+        # id itself, so it is still valid after a restart or redeploy.
+        client_info = provider.new_client(
+            redirect_uris=[str(u) for u in redirect_uris_raw],
+            auth_method=auth_method,
+            grant_types=list(grant_types),
             response_types=body.get("response_types", ["code"]),
-            scope=" ".join(_SCOPES),
         )
-        await provider.register_client(client_info)
-        logger.info("CLIENT REGISTERED: client_id=%s auth_method=%s", client_id, auth_method)
+        client_id = client_info.client_id
+        client_secret = client_info.client_secret
+        logger.info("CLIENT REGISTERED: auth_method=%s redirect_uris=%s", auth_method, redirect_uris_raw)
 
         resp_body: dict = {
             "client_id": client_id,
-            "client_id_issued_at": issued_at,
+            "client_id_issued_at": client_info.client_id_issued_at,
             "redirect_uris": redirect_uris_raw,
             "grant_types": grant_types,
             "response_types": ["code"],
@@ -439,14 +696,12 @@ def create_app() -> Starlette:
         creds = flow.credentials
         user_email = await _fetch_email(creds.token)
 
-        creds_data = {
-            "token": creds.token,
-            "refresh_token": creds.refresh_token,
-            "token_uri": creds.token_uri,
-            "client_id": creds.client_id,
-            "client_secret": creds.client_secret,
-            "scopes": list(creds.scopes) if creds.scopes else _SCOPES,
-        }
+        if not creds.refresh_token:
+            logger.warning(
+                "Google returned no refresh token for %s; the connection will only "
+                "last until the Google access token expires (~1h)", user_email
+            )
+        creds_data = _creds_to_store(creds)
 
         if is_mcp:
             params: AuthorizationParams = pending["params"]
@@ -475,14 +730,7 @@ def create_app() -> Starlette:
                 status_code=302,
             )
         else:
-            payload = {
-                "credentials": creds_data,
-                "email": user_email,
-                "client_id": "browser",
-                "scopes": _SCOPES,
-                "expires_at": int(time.time()) + 86400,
-            }
-            bearer = _encode_token(payload, secret_key)
+            bearer = provider.browser_session_token(creds_data, user_email)
             request.session["user_email"] = user_email
             request.session["bearer_token"] = bearer
             return RedirectResponse("/", status_code=302)
@@ -570,11 +818,13 @@ def create_app() -> Starlette:
                 return
 
             creds = _creds_from_store(payload["credentials"])
+            _apply_cached_google_token(creds)
             ctx_token = _credentials_ctx.set(creds)
             try:
                 await session_manager.handle_request(scope, receive, send)
             finally:
                 _credentials_ctx.reset(ctx_token)
+                _remember_google_token(creds)
 
     # ------------------------------------------------------------------
     # Assemble Starlette app
@@ -646,6 +896,7 @@ def create_app() -> Starlette:
         ],
         lifespan=lifespan,
     )
+    app.state.provider = provider
     return app
 
 

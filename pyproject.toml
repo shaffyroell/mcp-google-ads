@@ -22,7 +22,8 @@ dependencies = [
     "google-api-python-client>=2.163.0",
     "google-auth-httplib2>=0.2.0",
     "google-auth-oauthlib>=1.2.1",
-    "mcp>=1.24.0",
+    # mcp 2.x renamed FastMCP and changed the auth APIs this server uses.
+    "mcp>=1.24.0,<2",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +34,7 @@ web = [
     "itsdangerous>=2.2.0",
     "starlette>=0.46.0",
     "httpx>=0.28.1",
+    "cryptography>=42.0.0",
 ]
 
 [project.scripts]

@@ -616,6 +616,13 @@ If you're having trouble connecting:
 5. Look for error messages in Claude's response when you try to use a tool
 6. Ensure your virtual environment is activated when running the server manually
 
+### Claude.ai Connector Keeps Signing Out (hosted / Railway deployment)
+
+The web server (`web_server.py`) issues Claude a refresh token, so the connector should stay signed in indefinitely; you only reconnect if you revoke access in your Google account. If you're still being signed out, check these two settings:
+
+1. **Set `SECRET_KEY`** in your hosting environment to a long random value (e.g. `python -c "import secrets; print(secrets.token_hex(32))"`) and never change it. Every token is encrypted with this key, so changing it signs every client out. If it isn't set, a key is derived from `GOOGLE_ADS_CLIENT_SECRET` instead.
+2. **Publish your Google OAuth app.** In Google Cloud Console → *Google Auth Platform → Audience*, set the publishing status to **In production**. While an External app is in *Testing*, Google expires its refresh tokens after **7 days**, and you'd have to reconnect every week no matter what the server does.
+
 ### Google Ads API Limitations
 
 If you encounter issues related to API quotas or permissions:
